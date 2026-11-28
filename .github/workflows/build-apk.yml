@@ -1,4 +1,4 @@
-name: Build HT SelectorGuard v2.9.22 SafeTopTabs Phone and Watch8
+name: Build HT SelectorGuard v2.9.22 SafeTopTabs Maven Retry Fix
 
 on:
   workflow_dispatch:
@@ -150,6 +150,29 @@ jobs:
           done
           if [ "$missing" -ne 0 ]; then exit 1; fi
           echo "Source verification passed."
+      - name: Prioritize Maven Central and check dependency endpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYREPOS'
+          from pathlib import Path
+          p = Path('settings.gradle')
+          s = p.read_text(encoding='utf-8')
+          old = 'google(); mavenCentral()'
+          if old in s:
+              p.write_text(s.replace(old, 'mavenCentral(); google()'), encoding='utf-8')
+              print('Maven Central is now queried before Google Maven.')
+          else:
+              print('Repository order unchanged: expected declaration not found.')
+          PYREPOS
+          echo 'Checking Maven Central Kotlin dependency:'
+          curl -fLsS -o /dev/null --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 3 \
+            https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.9.20/kotlin-stdlib-jdk8-1.9.20.pom \
+            || echo '::warning::Maven Central probe failed; Gradle will still try to resolve dependencies.'
+          echo 'Checking Google Maven Android Gradle plugin:'
+          curl -fLsS -o /dev/null --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 3 \
+            https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/8.7.3/gradle-8.7.3.pom \
+            || echo '::warning::Google Maven probe failed; Gradle will still try to resolve dependencies.'
       - name: Android SDK 35
         shell: bash
         run: |
@@ -203,17 +226,39 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          gradle :app:assembleDebug :wear:assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee gradle-build.log
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt $attempt/3"
+            if gradle :app:assembleDebug :wear:assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee "gradle-build-$attempt.log"; then
+              cp "gradle-build-$attempt.log" gradle-build.log
+              exit 0
+            fi
+            cp "gradle-build-$attempt.log" gradle-build.log
+            if ! grep -qiE 'Could not resolve|Could not download|Could not (GET|HEAD)|Read timed out|Connection reset|Connection timed out|UnknownHostException|Temporary failure in name resolution|PKIX path building failed' gradle-build.log; then
+              echo 'Non-dependency build error; stopping without retry.'
+              exit 1
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 15))"
+            fi
+          done
+          exit 1
       - name: Show compile error summary when build fails
         if: failure()
         shell: bash
         run: |
           if [ -f gradle-build.log ]; then
             echo '--- Java and Gradle compiler failures ---'
-            grep -n -E 'error:|FAILURE:|What went wrong:|Execution failed|cannot find symbol|package .* does not exist' gradle-build.log | tail -70 || true
+            grep -n -iE 'error:|FAILURE:|What went wrong:|Execution failed|cannot find symbol|package .* does not exist|Could not resolve|Could not download|Could not get resource|Could not (GET|HEAD)|status code|timed out|UnknownHostException|PKIX|Connection reset' gradle-build.log | tail -100 || true
             echo '--- Last 100 build lines ---'
             tail -100 gradle-build.log
           fi
+      - name: Upload dependency and Gradle diagnostic logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HT-v2.9.22-Gradle-Diagnostics
+          path: gradle-build*.log
+          if-no-files-found: ignore
       - name: Verify watch launcher declaration in source
         shell: bash
         run: |
